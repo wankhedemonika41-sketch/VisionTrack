@@ -1,0 +1,318 @@
+
+"""
+Real-time Vehicle Analytics Pipeline
+
+RTSP input -> TrafficCamNet -> NvDCF Tracker -> Bounding Boxes
+-> H.264 Encoder -> RTSP Output -> MediaMTX
+
+Vehicle line-crossing events are stored in PostgreSQL.
+"""
+
+import queue
+import threading
+import time
+from multiprocessing import Process
+
+import psycopg2
+from pyservicemaker import Pipeline, Probe, BatchMetadataOperator
+
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
+RTSP_IN = "rtsp://127.0.0.1:8554/traffic"
+RTSP_OUT = "rtsp://127.0.0.1:8554/annotated"
+
+PGIE_CONFIG = "/workspace/deepstream/configs/pgie_trafficcamnet.txt"
+
+TRACKER_CONFIG = (
+    "/opt/nvidia/deepstream/deepstream/samples/"
+    "configs/deepstream-app/config_tracker_NvDCF_perf.yml"
+)
+
+TRACKER_LIB = (
+    "/opt/nvidia/deepstream/deepstream/lib/"
+    "libnvds_nvmultiobjecttracker.so"
+)
+
+LINE_Y = 360
+
+DB_CONFIG = {
+    "host": "127.0.0.1",
+    "port": 5433,
+    "dbname": "vehicles",
+    "user": "vehicle",
+    "password": "vehicle123"
+}
+
+
+# --------------------------------------------------
+# DATABASE WRITER
+# --------------------------------------------------
+
+class DBWriter:
+    """Stores vehicle counting events in PostgreSQL."""
+
+    def __init__(self):
+        self.q = queue.Queue(maxsize=10000)
+
+        threading.Thread(
+            target=self._run,
+            daemon=True
+        ).start()
+
+    def put(self, event):
+        try:
+            self.q.put_nowait(event)
+        except queue.Full:
+            print("DB queue full, dropping event", flush=True)
+
+    def _run(self):
+        conn = None
+
+        while True:
+            event = self.q.get()
+
+            while True:
+                try:
+                    if conn is None:
+                        conn = psycopg2.connect(**DB_CONFIG)
+                        conn.autocommit = True
+
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO detections
+                            (vehicle_id, vehicle_type, color,
+                             direction, detected_at)
+                            VALUES (%s, %s, %s, %s, to_timestamp(%s))
+                            """,
+                            (
+                                event["vehicle_id"],
+                                event["vehicle_type"],
+                                event["color"],
+                                event["direction"],
+                                event["timestamp"]
+                            )
+                        )
+
+                    break
+
+                except Exception as e:
+                    print("DB error, retrying:", e, flush=True)
+
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+                    conn = None
+                    time.sleep(2)
+
+
+# --------------------------------------------------
+# VEHICLE LINE COUNTER
+# --------------------------------------------------
+
+class LineCounter(BatchMetadataOperator):
+    """Counts each tracked car once when it crosses the counting line."""
+
+    def __init__(self, writer):
+        super().__init__()
+
+        self.writer = writer
+        self.last_y = {}
+        self.counted = set()
+        self.total = 0
+
+    def handle_metadata(self, batch_meta):
+
+        for frame_meta in batch_meta.frame_items:
+
+            for obj in frame_meta.object_items:
+
+                # TrafficCamNet class ID 0 = car
+                if obj.class_id != 0:
+                    continue
+
+                tid = obj.object_id
+
+                # Ignore objects without a valid tracking ID
+                if tid is None or tid > 1_000_000_000:
+                    continue
+
+                rect = obj.rect_params
+
+                center_y = rect.top + rect.height / 2
+
+                previous_y = self.last_y.get(tid)
+
+                if previous_y is not None and tid not in self.counted:
+
+                    direction = None
+
+                    if previous_y < LINE_Y <= center_y:
+                        direction = "down"
+
+                    elif previous_y > LINE_Y >= center_y:
+                        direction = "up"
+
+                    if direction:
+
+                        self.counted.add(tid)
+                        self.total += 1
+
+                        event = {
+                            "vehicle_id": int(tid),
+                            "vehicle_type": "car",
+                            "color": None,
+                            "direction": direction,
+                            "timestamp": time.time()
+                        }
+
+                        print(
+                            f"COUNT #{self.total}: {event}",
+                            flush=True
+                        )
+
+                        self.writer.put(event)
+
+                self.last_y[tid] = center_y
+
+
+# --------------------------------------------------
+# DEEPSTREAM PIPELINE
+# --------------------------------------------------
+
+def main():
+
+    writer = DBWriter()
+
+    pipeline = (
+        Pipeline("vehicle-analytics")
+
+        # RTSP input
+        .add(
+            "nvurisrcbin",
+            "src",
+            {"uri": RTSP_IN}
+        )
+
+        # Stream multiplexer
+        .add(
+            "nvstreammux",
+            "mux",
+            {
+                "batch-size": 1,
+                "width": 1280,
+                "height": 720,
+                "live-source": 1,
+                "batched-push-timeout": 40000
+            }
+        )
+
+        # Vehicle detection model
+        .add(
+            "nvinfer",
+            "pgie",
+            {"config-file-path": PGIE_CONFIG}
+        )
+
+        # Object tracker
+        .add(
+            "nvtracker",
+            "tracker",
+            {
+                "ll-config-file": TRACKER_CONFIG,
+                "ll-lib-file": TRACKER_LIB
+            }
+        )
+
+        # Draw actual detection bounding boxes and labels
+        .add(
+            "nvdsosd",
+            "osd",
+            {
+                "display-bbox": True,
+                "display-text": True,
+                "process-mode": 1
+            }
+        )
+
+        # H.264 hardware encoder
+        .add(
+            "nvv4l2h264enc",
+            "encoder",
+            {
+                "bitrate": 4000000,
+                "iframeinterval": 30,
+                "insert-sps-pps": True
+            }
+        )
+
+        # H.264 parser
+        .add(
+            "h264parse",
+            "parser"
+        )
+
+        # Publish annotated video to MediaMTX
+        .add(
+            "rtspclientsink",
+            "publisher",
+            {
+                "location": RTSP_OUT,
+                "latency": 200
+            }
+        )
+
+        # Connect the source to the multiplexer
+        .link(
+            ("src", "mux"),
+            ("", "sink_%u")
+        )
+
+        # Connect the complete video pipeline
+        .link(
+            "mux",
+            "pgie",
+            "tracker",
+            "osd",
+            "encoder",
+            "parser",
+            "publisher"
+        )
+
+        # Keep the existing counting probe after the tracker
+        .attach(
+            "tracker",
+            Probe("line_counter", LineCounter(writer))
+        )
+    )
+
+    print("Starting Vehicle Analytics Pipeline...", flush=True)
+    print("Input stream:", RTSP_IN, flush=True)
+    print("Annotated stream:", RTSP_OUT, flush=True)
+
+    pipeline.start().wait()
+
+
+# --------------------------------------------------
+# APPLICATION ENTRY POINT
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    process = Process(target=main)
+
+    try:
+        process.start()
+        process.join()
+
+    except KeyboardInterrupt:
+        print("\nStopping DeepStream...", flush=True)
+
+        process.terminate()
+        process.join()
