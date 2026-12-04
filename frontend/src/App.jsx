@@ -1,4 +1,3 @@
-
 import { useEffect, useState } from "react";
 import "./index.css";
 
@@ -17,8 +16,10 @@ function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
 
-  async function loadDashboard() {
-    setRefreshing(true);
+  // showSpinner is true only when the user clicks "Refresh Data",
+  // so the automatic 3-second refresh does not flicker the button.
+  async function loadDashboard(showSpinner = false) {
+    if (showSpinner) setRefreshing(true);
 
     try {
       const [statsResponse, recentResponse] = await Promise.all([
@@ -37,11 +38,9 @@ function App() {
       setRecent(recentData);
       setConnected(true);
       setLastUpdated(new Date());
-
     } catch (error) {
       setConnected(false);
       console.error("Dashboard API error:", error);
-
     } finally {
       setRefreshing(false);
     }
@@ -50,7 +49,7 @@ function App() {
   useEffect(() => {
     loadDashboard();
 
-    const timer = setInterval(loadDashboard, 3000);
+    const timer = setInterval(() => loadDashboard(), 3000);
 
     return () => clearInterval(timer);
   }, []);
@@ -60,9 +59,25 @@ function App() {
     return Math.round((count / stats.total) * 100);
   };
 
+  // Maps the stored colour name to a dot colour for the detection cards.
+  const colorSwatch = (c) => {
+    const known = [
+      "red",
+      "blue",
+      "green",
+      "yellow",
+      "white",
+      "black",
+      "silver",
+      "gray",
+      "orange",
+    ];
+    const v = (c || "").toLowerCase();
+    return known.includes(v) ? v : "#9ca3af";
+  };
+
   return (
     <div className="dashboard">
-
       {/* HEADER */}
 
       <header className="topbar">
@@ -78,7 +93,6 @@ function App() {
       </header>
 
       <main>
-
         {/* PAGE HEADING */}
 
         <section className="welcome">
@@ -93,7 +107,7 @@ function App() {
             )}
           </div>
 
-          <button onClick={loadDashboard} disabled={refreshing}>
+          <button onClick={() => loadDashboard(true)} disabled={refreshing}>
             {refreshing ? "Refreshing..." : "Refresh Data"}
           </button>
         </section>
@@ -101,7 +115,6 @@ function App() {
         {/* STATISTICS */}
 
         <section className="stats-grid">
-
           <div className="stat-card">
             <span className="stat-icon">V</span>
             <p>Total Vehicles Detected</p>
@@ -122,41 +135,86 @@ function App() {
             <h2>{stats.by_direction.length}</h2>
             <small>Recorded crossing directions</small>
           </div>
-
         </section>
 
-        {/* LIVE TRAFFIC VIDEO */}
+        {/* LIVE VIDEO + LIVE DETECTIONS (vertical box) */}
 
-        <section className="panel live-camera-panel">
+        <section className="live-layout">
+          <div className="panel live-camera-panel">
+            <div className="panel-heading">
+              <div>
+                <h3>Live Traffic Camera</h3>
+                <p>Real-time video stream from MediaMTX</p>
+              </div>
 
-          <div className="panel-heading">
-            <div>
-              <h3>Live Traffic Camera</h3>
-              <p>Real-time video stream from MediaMTX</p>
+              <span className="live-label">LIVE STREAM</span>
             </div>
 
-            <span className="live-label">LIVE STREAM</span>
+            <div className="video-container">
+              <iframe
+                src={STREAM_URL}
+                title="Live Traffic Stream"
+                allow="autoplay; fullscreen; picture-in-picture"
+                allowFullScreen
+              />
+            </div>
+
+            <p className="note">Video source: FFmpeg · MediaMTX · WebRTC</p>
           </div>
 
-          <div className="video-container">
-            <iframe
-              src={STREAM_URL}
-              title="Live Traffic Stream"
-              allow="autoplay; fullscreen; picture-in-picture"
-              allowFullScreen
-            />
-          </div>
+          <aside className="panel detections-panel">
+            <div className="panel-heading">
+              <div>
+                <h3>Live Detections</h3>
+                <p>Latest vehicles crossing the line</p>
+              </div>
 
-          <p className="note">
-            Video source: FFmpeg · MediaMTX · WebRTC
-          </p>
+              <span className="live-label">{connected ? "LIVE" : "OFFLINE"}</span>
+            </div>
 
+            <div className="detection-list">
+              {recent.slice(0, 8).map((item) => (
+                <div className="detection-card" key={item.id}>
+                  <div className="detection-top">
+                    <strong>ID {item.vehicle_id}</strong>
+                    <span className="direction">
+                      {item.direction || "Unknown"}
+                    </span>
+                  </div>
+
+                  <div className="detection-meta">
+                    <span>{item.vehicle_type || "Unknown"}</span>
+
+                    <span className="color-chip">
+                      <i style={{ background: colorSwatch(item.color) }} />
+                      {item.color || "Unknown"}
+                    </span>
+                  </div>
+
+                  {/* Shown only when the API returns bounding-box fields */}
+                  {item.bbox_w != null && (
+                    <small>
+                      Box: ({item.bbox_x}, {item.bbox_y}) · {item.bbox_w}×
+                      {item.bbox_h}px
+                    </small>
+                  )}
+
+                  <small className="update-time">
+                    {item.detected_at
+                      ? new Date(item.detected_at).toLocaleTimeString()
+                      : "Unknown"}
+                  </small>
+                </div>
+              ))}
+
+              {!recent.length && <p className="empty">No detections yet</p>}
+            </div>
+          </aside>
         </section>
 
         {/* VEHICLE ANALYTICS */}
 
         <section className="content-grid">
-
           {/* COLOUR DISTRIBUTION */}
 
           <div className="panel">
@@ -191,7 +249,8 @@ function App() {
 
             <p className="note">
               Color classification is not yet enabled in the DeepStream
-              pipeline. Unknown values are displayed as recorded in the database.
+              pipeline. Unknown values are displayed as recorded in the
+              database.
             </p>
           </div>
 
@@ -212,13 +271,11 @@ function App() {
               <p className="empty">No direction data available</p>
             )}
           </div>
-
         </section>
 
         {/* RECENT DATABASE RECORDS */}
 
         <section className="panel recent-panel">
-
           <div className="panel-heading">
             <div>
               <h3>Recent Vehicle Detections</h3>
@@ -232,7 +289,6 @@ function App() {
 
           <div className="table-wrap">
             <table>
-
               <thead>
                 <tr>
                   <th>Event ID</th>
@@ -245,7 +301,6 @@ function App() {
               </thead>
 
               <tbody>
-
                 {recent.map((item) => (
                   <tr key={item.id}>
                     <td>#{item.id}</td>
@@ -274,20 +329,17 @@ function App() {
                     </td>
                   </tr>
                 )}
-
               </tbody>
             </table>
           </div>
-
         </section>
 
         {/* FOOTER */}
 
         <footer>
-          Vehicle Analytics Pipeline |
-          React · FastAPI · PostgreSQL · NVIDIA DeepStream · MediaMTX
+          Vehicle Analytics Pipeline | React · FastAPI · PostgreSQL · NVIDIA
+          DeepStream · MediaMTX
         </footer>
-
       </main>
     </div>
   );
